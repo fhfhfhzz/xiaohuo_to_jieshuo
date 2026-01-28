@@ -6,6 +6,7 @@ import { ENV } from "./_core/env";
 import { invokeLLM } from "./_core/llm";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
+import { batchGenerateImages, type ScenePrompt } from "./imageService";
 
 // Bearer Token 认证中间件
 const authenticatedProcedure = publicProcedure.use(async ({ ctx, next }) => {
@@ -454,6 +455,200 @@ ${scriptResult.script}`;
             analysis: analysisResult,
             script: scriptResult,
             prompts: promptsResult,
+          };
+        } catch (error: any) {
+          throw new TRPCError({
+            code: 'INTERNAL_SERVER_ERROR',
+            message: `完整工作流执行失败: ${error.message}`,
+          });
+        }
+      }),
+
+    // 第四步：批量生成图片
+    generateImages: authenticatedProcedure
+      .input(z.object({
+        prompts: z.array(z.object({
+          scene: z.string(),
+          prompt: z.string(),
+          style: z.string(),
+        })),
+      }))
+      .mutation(async ({ input }) => {
+        try {
+          console.log(`[API] 开始批量生成图片，共 ${input.prompts.length} 个场景`);
+          
+          const images = await batchGenerateImages(input.prompts as ScenePrompt[]);
+          
+          console.log(`[API] 图片生成完成，成功 ${images.length}/${input.prompts.length} 张`);
+          
+          return {
+            success: true,
+            images,
+            total: input.prompts.length,
+            generated: images.length,
+          };
+        } catch (error: any) {
+          throw new TRPCError({
+            code: 'INTERNAL_SERVER_ERROR',
+            message: `图片生成失败: ${error.message}`,
+          });
+        }
+      }),
+
+    // 完整工作流增强版：分析 + 脚本 + 提示词 + 图片
+    generateAllWithImages: authenticatedProcedure
+      .input(z.object({
+        content: z.string().min(100, "章节内容太短，至少需要100个字符"),
+        title: z.string().optional(),
+        duration: z.number().min(180).max(300).optional().default(240),
+        generateImages: z.boolean().optional().default(true),
+      }))
+      .mutation(async ({ input }) => {
+        try {
+          // 第一步：分析内容
+          const analysisPrompt = `你现在是一名资深的短视频爆款拆解官。请阅读以下小说章节内容，提取出最适合做短视频解说的核心冲突和爽点。
+
+要求：
+1. 找出章节中的'黄金3秒'钩子（Hook）。
+2. 梳理出2-3个情绪爆发点（如打脸、反转、震惊）。
+3. 总结主角的人设魅力点。
+
+小说内容：
+${input.content}`;
+
+          const analysisResponse = await invokeLLM({
+            messages: [
+              { role: "system", content: "你是一个专业的短视频内容分析专家。" },
+              { role: "user", content: analysisPrompt },
+            ],
+          });
+
+          const analysisContent = analysisResponse.choices[0]?.message?.content;
+          if (!analysisContent || typeof analysisContent !== 'string') {
+            throw new Error('内容分析步骤失败');
+          }
+
+          const analysisResult = { analysis: analysisContent };
+
+          // 第二步：生成脚本
+          const scriptPrompt = `你现在是一名拥有千万粉丝的小说解说博主，擅长制作'重生/神豪/系统'类动漫解说视频。请根据提供的剧情大纲，编写一段${input.duration}秒（${Math.floor(input.duration / 60)}分钟）的解说脚本。
+
+**脚本要求：**
+1. **第一人称叙事**：以主角'我'的视角展开，增加代入感。
+2. **黄金3秒开头**：第一句话必须极其抓人，直接抛出反差或危机。
+3. **节奏感**：句子要短，口语化，多用动词，避免长篇大论。
+4. **完整故事弧线**：包含完整的起承转合，不要跳跃。
+5. **丰富细节**：包含关键对话、人物表情、场景描写。
+6. **结尾钩子**：在视频末尾留出强烈的悬念，引导用户点赞关注看下集。
+
+请以JSON格式输出，包含以下字段：
+- title: 视频标题（吸引人的标题）
+- hook: 黄金3秒开头文案
+- script: 完整的解说脚本（${input.duration}秒）
+- ending: 结尾悬念文案
+
+小说内容：
+${input.content}`;
+
+          const scriptResponse = await invokeLLM({
+            messages: [
+              { role: "system", content: "你是一个专业的短视频脚本创作专家。" },
+              { role: "user", content: scriptPrompt },
+            ],
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: "script_generation",
+                strict: true,
+                schema: {
+                  type: "object",
+                  properties: {
+                    title: { type: "string" },
+                    hook: { type: "string" },
+                    script: { type: "string" },
+                    ending: { type: "string" },
+                  },
+                  required: ["title", "hook", "script", "ending"],
+                  additionalProperties: false,
+                },
+              },
+            },
+          });
+
+          const scriptContent = scriptResponse.choices[0]?.message?.content;
+          if (!scriptContent || typeof scriptContent !== 'string') {
+            throw new Error('脚本生成步骤失败');
+          }
+          const scriptResult = JSON.parse(scriptContent);
+
+          // 第三步：生成AI绘画提示词
+          const promptsPrompt = `请根据以下解说脚本，为关键场景生成对应的AI绘画提示词（Prompt）。
+
+要求：
+1. 风格统一为'高画质都市动漫风'（high-quality urban anime style）。
+2. 突出人物的情绪表情（如：shocked, smirking, cold）。
+3. 突出环境氛围（如：luxury restaurant, system interface, broken phone）。
+4. 提示词必须使用英文。
+5. 每个提示词应该是完整的、可直接用于AI绘画工具的描述。
+
+脚本内容：
+${scriptResult.script}`;
+
+          const promptsResponse = await invokeLLM({
+            messages: [
+              { role: "system", content: "You are a professional AI art prompt engineer." },
+              { role: "user", content: promptsPrompt },
+            ],
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: "prompt_generation",
+                strict: true,
+                schema: {
+                  type: "object",
+                  properties: {
+                    prompts: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          scene: { type: "string" },
+                          prompt: { type: "string" },
+                          style: { type: "string" },
+                        },
+                        required: ["scene", "prompt", "style"],
+                        additionalProperties: false,
+                      },
+                    },
+                  },
+                  required: ["prompts"],
+                  additionalProperties: false,
+                },
+              },
+            },
+          });
+
+          const promptsContent = promptsResponse.choices[0]?.message?.content;
+          if (!promptsContent || typeof promptsContent !== 'string') {
+            throw new Error('AI绘画提示词生成步骤失败');
+          }
+          const promptsResult = JSON.parse(promptsContent);
+
+          // 第四步：生成图片（如果需要）
+          let images: Array<{ scene: string; url: string; prompt: string }> = [];
+          if (input.generateImages && promptsResult.prompts && promptsResult.prompts.length > 0) {
+            console.log(`[API] 开始生成图片，共 ${promptsResult.prompts.length} 个场景`);
+            images = await batchGenerateImages(promptsResult.prompts as ScenePrompt[]);
+            console.log(`[API] 图片生成完成，成功 ${images.length}/${promptsResult.prompts.length} 张`);
+          }
+
+          return {
+            success: true,
+            title: input.title || scriptResult.title,
+            analysis: analysisResult,
+            script: scriptResult,
+            prompts: promptsResult,
+            images: images.length > 0 ? images : undefined,
           };
         } catch (error: any) {
           throw new TRPCError({
